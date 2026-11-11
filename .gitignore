@@ -13,3 +13,6 @@ lights.json
 # vendor/PyMeshSDK/PyMeshSDK.so
 *.xapk
 amaran/
+
+# Local diagnostic backups may contain private device/profile settings.
+.debug-backups/

@@ -12,6 +12,7 @@ import * as crypto from "crypto";
 import noble from "@abandonware/noble";
 import type { Config, LightConfig } from "./config.js";
 import * as telink from "./telink.js";
+import { MeshSequenceStore, sequenceStatePath, minimumSequenceFromEnvironment } from "./mesh-sequence.js";
 
 // Provisioner address (0x0001 is standard for SIG mesh provisioner).
 const LOCAL_ADDRESS = 0x0001;
@@ -336,8 +337,8 @@ export class MeshController {
   private dataIn: any = null;
   private dataOut: any = null;
   private ivIndex = 0;
-  // Random start in 12M–16M range: avoids replay rejection between successive runs.
-  private seq = parseInt(process.env.MESH_SEQ ?? '') || (12000000 + Math.floor(Math.random() * 4000000));
+  // Shared by proxy configuration and access messages; never rewind or wrap.
+  private readonly sequence: MeshSequenceStore;
 
   private readonly aid: number;
   private readonly nid: number;
@@ -357,6 +358,11 @@ export class MeshController {
     this.aid = k4(this.appKey);
     this.relayHubUUID = config.relayHub; // MAC address stored as-is
     this.lights = config.lights;
+    const networkId = crypto.createHash("sha256").update(netKey).digest("hex");
+    this.sequence = new MeshSequenceStore({
+      stateFile: sequenceStatePath(networkId, LOCAL_ADDRESS), networkId,
+      sourceAddress: LOCAL_ADDRESS, minimumNext: minimumSequenceFromEnvironment(),
+    });
   }
 
   async connect(preferredMac?: string): Promise<boolean> {
@@ -565,8 +571,7 @@ export class MeshController {
   }
 
   private nextSeq(): number {
-    this.seq = (this.seq + 1) & 0xffffff;
-    return this.seq;
+    return this.sequence.next();
   }
 
   async send(dst: number, opcode: number, params: Buffer, retries = 3): Promise<void> {
