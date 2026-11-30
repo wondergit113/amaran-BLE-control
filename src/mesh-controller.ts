@@ -26,6 +26,10 @@ const PROXY_SERVICE = "1828";
 const PROXY_DATA_IN = "2add"; // write mesh messages here
 const PROXY_DATA_OUT = "2ade"; // notifications come from here
 
+// Gap left after an unacknowledged write so we do not outrun the controller's
+// transmit queue. Neewer's acked writes on this machine settle in 3-8ms.
+const WRITE_PACE_MS = 20;
+
 // ─── Mesh Opcodes (stored as little-endian integers — see Opcode.java) ───────
 
 // All physical controls use the Telink proprietary opcode 0x26.
@@ -348,7 +352,7 @@ export class MeshController {
   private readonly relayHubUUID: string; // actually the relay hub MAC address
   readonly lights: LightConfig[];
 
-  constructor(config: Config) {
+  constructor(config: Config, private readonly onUnexpectedDisconnect?: () => void) {
     const netKey = Buffer.from(config.netKey, "hex");
     this.appKey = Buffer.from(config.appKey, "hex");
     const derived = k2(netKey);
@@ -443,6 +447,13 @@ export class MeshController {
         try {
           await p.connectAsync();
           self.peripheral = p;
+          p.once("disconnect", () => {
+            if (self.peripheral !== p) return;
+            self.peripheral = null;
+            self.dataIn = null;
+            self.dataOut = null;
+            self.onUnexpectedDisconnect?.();
+          });
 
           const { characteristics } = await p.discoverSomeServicesAndCharacteristicsAsync(
             [PROXY_SERVICE], [PROXY_DATA_IN, PROXY_DATA_OUT]
@@ -509,10 +520,17 @@ export class MeshController {
     });
   }
 
-  // Wraps a writeAsync with a hard timeout: on macOS+noble, writeWithoutResponse
-  // sometimes never resolves its confirmation callback even though the bytes
-  // were delivered. We treat slow writes as "fire and forget" after a few seconds.
+  // Write-without-response carries no ATT acknowledgement, and on the mesh proxy
+  // characteristic noble's confirmation callback never fires at all — so racing it
+  // against a timeout burned the full timeout on every write, making one on/off
+  // cost ~6.4s. Fire those writes and pace them instead; only acknowledged writes
+  // are worth awaiting.
   private async writeWithTimeout(char: any, data: Buffer, withoutResponse: boolean, ms = 3000): Promise<"ok" | "timeout"> {
+    if (withoutResponse) {
+      char.write(data, true);
+      await new Promise(r => setTimeout(r, WRITE_PACE_MS));
+      return "ok";
+    }
     const writeP = char.writeAsync(data, withoutResponse).then(() => "ok" as const);
     const timeoutP = new Promise<"timeout">(r => setTimeout(() => r("timeout"), ms));
     return Promise.race([writeP, timeoutP]);
@@ -575,8 +593,8 @@ export class MeshController {
   }
 
   async send(dst: number, opcode: number, params: Buffer, retries = 3): Promise<void> {
-    if (!this.dataIn) throw new Error("Not connected");
     for (let i = 0; i < retries; i++) {
+      if (!this.dataIn) throw new Error("Not connected");
       const seq = this.nextSeq();
       const pdu = buildProxyPDU(
         this.appKey, this.aid, this.nid, this.encKey, this.privKey,
@@ -634,8 +652,12 @@ export class MeshController {
   }
 
   async disconnect(): Promise<void> {
-    if (this.peripheral) {
-      await this.peripheral.disconnectAsync();
+    const peripheral = this.peripheral;
+    this.peripheral = null;
+    this.dataIn = null;
+    this.dataOut = null;
+    if (peripheral) {
+      await peripheral.disconnectAsync();
       console.log("Disconnected");
     }
   }

@@ -19,7 +19,11 @@ export { SOCKET_PATH, PID_PATH } from "./daemon-paths.js";
 
 async function runDaemon() {
   const config = loadConfig();
-  const ctrl = new MeshController(config);
+  const ctrl = new MeshController(config, () => {
+    // Let the supervisor start a fresh scan and rebuild the mesh proxy connection.
+    console.error("Amaran Bluetooth proxy disconnected. Exiting to reconnect.");
+    process.exit(1);
+  });
 
   // ── Connect ─────────────────────────────────────────────────────────────────
   console.log("Connecting to lights...");

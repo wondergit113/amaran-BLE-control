@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 import { MeshSequenceStore, MAX_MESH_SEQUENCE, LEGACY_MIGRATION_FLOOR, minimumSequenceFromEnvironment } from "../src/mesh-sequence.ts";
 
@@ -99,7 +100,7 @@ test("closed owners cannot send after releasing ownership", (t) => {
   const f=fixture(t); const s=f.open(); s.close(); assert.throws(()=>s.next(),/closed/);
 });
 
-test("controller shares the allocator across proxy packets, commands, and IV observations", async () => {
+test("controller shares the allocator and invalidates the proxy on unexpected disconnect", async () => {
   const ts = (await import("typescript")).default;
   const crypto = await import("node:crypto");
   const issued = [];
@@ -107,9 +108,19 @@ test("controller shares the allocator across proxy packets, commands, and IV obs
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop:true },
   }).outputText;
   const counter = { next() { const n=100+issued.length; issued.push(n); return n; } };
+  const noble = Object.assign(new EventEmitter(), { stopScanningAsync: async () => {} });
+  const dataIn = { uuid: "2add", write() {} };
+  const dataOut = Object.assign(new EventEmitter(), { uuid: "2ade", subscribeAsync: async () => {} });
+  const peripheral = Object.assign(new EventEmitter(), {
+    address: "mock",
+    advertisement: { localName: "amaran" },
+    connectAsync: async () => {},
+    discoverSomeServicesAndCharacteristicsAsync: async () => ({ characteristics: [dataIn, dataOut] }),
+    async disconnectAsync() { this.emit("disconnect"); },
+  });
   const dependencies = {
     crypto,
-    "@abandonware/noble": {},
+    "@abandonware/noble": noble,
     "./telink.js": {},
     "./mesh-sequence.js": {
       MeshSequenceStore: class { constructor() { return counter; } },
@@ -122,16 +133,28 @@ test("controller shares the allocator across proxy packets, commands, and IV obs
     name => { if (!(name in dependencies)) throw new Error("Unexpected import: "+name); return dependencies[name]; },
     module,module.exports,callback=>{queueMicrotask(callback);return 0;},()=>{},{log(){},error(){},warn(){}},
   );
+  let disconnects = 0;
   const controller=new module.exports.MeshController({
     netKey:"00".repeat(16),appKey:"11".repeat(16),relayHub:"mock",lights:[{key:"test",name:"Test",mac:"mock",address:4}],
-  });
-  controller.dataIn={writeAsync:async()=>{}};
+  }, () => { disconnects++; });
+  const connect = () => {
+    const connecting = controller.connect();
+    noble.emit("discover", peripheral);
+    return connecting;
+  };
+  assert.equal(await connect(), true);
   await controller.setupProxyFilter();
   controller.ivIndex=1;
   await controller.send(4,0x26,Buffer.from([0]),3);
   controller.ivIndex=0;
   await controller.send(4,0x26,Buffer.from([0]),1);
   assert.deepEqual(issued,[100,101,102,103,104,105]);
+  peripheral.emit("disconnect");
+  assert.equal(disconnects, 1);
+  await assert.rejects(controller.send(4, 0x26, Buffer.from([0]), 1), /Not connected/);
+  assert.equal(await connect(), true);
+  await controller.disconnect();
+  assert.equal(disconnects, 1);
 });
 
 
